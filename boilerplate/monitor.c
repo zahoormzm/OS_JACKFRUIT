@@ -25,6 +25,7 @@
 #include <linux/timer.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
+#include <linux/workqueue.h>
 
 #include "monitor_ioctl.h"
 
@@ -39,6 +40,14 @@
  *   - remember whether the soft-limit warning was already emitted
  *   - include `struct list_head` linkage
  * ============================================================== */
+struct monitored_entry {
+    pid_t pid;
+    unsigned long soft_limit_bytes;
+    unsigned long hard_limit_bytes;
+    bool soft_limit_logged;
+    char container_id[MONITOR_NAME_LEN];
+    struct list_head list;
+};
 
 
 /* ==============================================================
@@ -51,6 +60,9 @@
  * You may choose either a mutex or a spinlock, but your README must
  * justify the choice in terms of the code paths you implemented.
  * ============================================================== */
+static LIST_HEAD(monitored_list);
+static DEFINE_MUTEX(monitored_lock);
+static struct work_struct monitor_work;
 
 
 /* --- Provided: internal device / timer state --- */
@@ -128,11 +140,94 @@ static void kill_process(const char *container_id,
            container_id, pid, rss_bytes, limit_bytes);
 }
 
+static bool monitor_request_matches(const struct monitored_entry *entry,
+                                    const struct monitor_request *req)
+{
+    bool pid_match = true;
+    bool id_match = true;
+
+    if (req->pid > 0)
+        pid_match = (entry->pid == req->pid);
+
+    if (req->container_id[0] != '\0')
+        id_match = (strncmp(entry->container_id,
+                            req->container_id,
+                            MONITOR_NAME_LEN) == 0);
+
+    return pid_match && id_match;
+}
+
+static void monitor_work_fn(struct work_struct *work)
+{
+    (void)work;
+
+    for (;;) {
+        struct monitored_entry *entry;
+        struct monitored_entry *tmp;
+        char container_id[MONITOR_NAME_LEN];
+        pid_t pid = -1;
+        unsigned long limit_bytes = 0;
+        long rss_bytes = -1;
+        bool emit_soft_event = false;
+        bool emit_hard_event = false;
+
+        mutex_lock(&monitored_lock);
+
+        list_for_each_entry_safe(entry, tmp, &monitored_list, list) {
+            rss_bytes = get_rss_bytes(entry->pid);
+            if (rss_bytes < 0) {
+                printk(KERN_INFO
+                       "[container_monitor] Removing stale entry container=%s pid=%d\n",
+                       entry->container_id, entry->pid);
+                list_del(&entry->list);
+                kfree(entry);
+                continue;
+            }
+
+            if (rss_bytes > (long)entry->hard_limit_bytes) {
+                strscpy(container_id, entry->container_id, sizeof(container_id));
+                pid = entry->pid;
+                limit_bytes = entry->hard_limit_bytes;
+                list_del(&entry->list);
+                kfree(entry);
+                emit_hard_event = true;
+                break;
+            }
+
+            if (!entry->soft_limit_logged &&
+                rss_bytes > (long)entry->soft_limit_bytes) {
+                entry->soft_limit_logged = true;
+                strscpy(container_id, entry->container_id, sizeof(container_id));
+                pid = entry->pid;
+                limit_bytes = entry->soft_limit_bytes;
+                emit_soft_event = true;
+                break;
+            }
+        }
+
+        mutex_unlock(&monitored_lock);
+
+        if (emit_hard_event) {
+            kill_process(container_id, pid, limit_bytes, rss_bytes);
+            continue;
+        }
+
+        if (emit_soft_event) {
+            log_soft_limit_event(container_id, pid, limit_bytes, rss_bytes);
+            continue;
+        }
+
+        break;
+    }
+}
+
 /* ---------------------------------------------------------------
  * Timer Callback - fires every CHECK_INTERVAL_SEC seconds.
  * --------------------------------------------------------------- */
 static void timer_callback(struct timer_list *t)
 {
+    (void)t;
+
     /* ==============================================================
      * TODO 3: Implement periodic monitoring.
      *
@@ -143,6 +238,7 @@ static void timer_callback(struct timer_list *t)
      *   - enforce hard limit and then remove the entry
      *   - avoid use-after-free while deleting during iteration
      * ============================================================== */
+    schedule_work(&monitor_work);
 
     mod_timer(&monitor_timer, jiffies + CHECK_INTERVAL_SEC * HZ);
 }
@@ -157,14 +253,22 @@ static void timer_callback(struct timer_list *t)
 static long monitor_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
     struct monitor_request req;
+    struct monitored_entry *entry;
+    struct monitored_entry *tmp;
 
     (void)f;
 
-    if (cmd != MONITOR_REGISTER && cmd != MONITOR_UNREGISTER)
+    if (cmd != MONITOR_REGISTER && cmd != MONITOR_UNREGISTER) {
+        printk(KERN_ERR "[container_monitor] Unsupported ioctl cmd=%u\n", cmd);
         return -EINVAL;
+    }
 
-    if (copy_from_user(&req, (struct monitor_request __user *)arg, sizeof(req)))
+    if (copy_from_user(&req, (struct monitor_request __user *)arg, sizeof(req))) {
+        printk(KERN_ERR "[container_monitor] copy_from_user failed for cmd=%u\n", cmd);
         return -EFAULT;
+    }
+
+    req.container_id[MONITOR_NAME_LEN - 1] = '\0';
 
     if (cmd == MONITOR_REGISTER) {
         printk(KERN_INFO
@@ -179,6 +283,54 @@ static long monitor_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
          *   - validate allocation and limits
          *   - insert into the shared list under the chosen lock
          * ============================================================== */
+        if (req.pid <= 0) {
+            printk(KERN_ERR "[container_monitor] Invalid pid=%d for register\n", req.pid);
+            return -EINVAL;
+        }
+
+        if (req.container_id[0] == '\0') {
+            printk(KERN_ERR "[container_monitor] Empty container ID on register\n");
+            return -EINVAL;
+        }
+
+        if (req.soft_limit_bytes == 0 || req.hard_limit_bytes == 0 ||
+            req.soft_limit_bytes > req.hard_limit_bytes) {
+            printk(KERN_ERR
+                   "[container_monitor] Invalid limits for container=%s pid=%d soft=%lu hard=%lu\n",
+                   req.container_id, req.pid, req.soft_limit_bytes, req.hard_limit_bytes);
+            return -EINVAL;
+        }
+
+        entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+        if (!entry) {
+            printk(KERN_ERR
+                   "[container_monitor] kmalloc failed for container=%s pid=%d\n",
+                   req.container_id, req.pid);
+            return -ENOMEM;
+        }
+
+        memset(entry, 0, sizeof(*entry));
+        entry->pid = req.pid;
+        entry->soft_limit_bytes = req.soft_limit_bytes;
+        entry->hard_limit_bytes = req.hard_limit_bytes;
+        strscpy(entry->container_id, req.container_id, sizeof(entry->container_id));
+
+        mutex_lock(&monitored_lock);
+        list_for_each_entry(tmp, &monitored_list, list) {
+            if (tmp->pid == entry->pid ||
+                strncmp(tmp->container_id,
+                        entry->container_id,
+                        sizeof(tmp->container_id)) == 0) {
+                mutex_unlock(&monitored_lock);
+                printk(KERN_ERR
+                       "[container_monitor] Duplicate registration for container=%s pid=%d\n",
+                       entry->container_id, entry->pid);
+                kfree(entry);
+                return -EEXIST;
+            }
+        }
+        list_add_tail(&entry->list, &monitored_list);
+        mutex_unlock(&monitored_lock);
 
         return 0;
     }
@@ -195,6 +347,26 @@ static long monitor_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
      *   - remove the matching entry safely if found
      *   - return status indicating whether a matching entry was removed
      * ============================================================== */
+    if (req.pid <= 0 && req.container_id[0] == '\0') {
+        printk(KERN_ERR "[container_monitor] Unregister requires pid and/or container ID\n");
+        return -EINVAL;
+    }
+
+    mutex_lock(&monitored_lock);
+    list_for_each_entry_safe(entry, tmp, &monitored_list, list) {
+        if (!monitor_request_matches(entry, &req))
+            continue;
+
+        list_del(&entry->list);
+        mutex_unlock(&monitored_lock);
+
+        printk(KERN_INFO
+               "[container_monitor] Removed container=%s pid=%d\n",
+               entry->container_id, entry->pid);
+        kfree(entry);
+        return 0;
+    }
+    mutex_unlock(&monitored_lock);
 
     return -ENOENT;
 }
@@ -235,6 +407,7 @@ static int __init monitor_init(void)
         return -1;
     }
 
+    INIT_WORK(&monitor_work, monitor_work_fn);
     timer_setup(&monitor_timer, timer_callback, 0);
     mod_timer(&monitor_timer, jiffies + CHECK_INTERVAL_SEC * HZ);
 
@@ -245,7 +418,11 @@ static int __init monitor_init(void)
 /* --- Provided: Module Exit --- */
 static void __exit monitor_exit(void)
 {
+    struct monitored_entry *entry;
+    struct monitored_entry *tmp;
+
     del_timer_sync(&monitor_timer);
+    cancel_work_sync(&monitor_work);
 
     /* ==============================================================
      * TODO 6: Free all remaining monitored entries.
@@ -254,6 +431,12 @@ static void __exit monitor_exit(void)
      *   - remove and free every list node safely
      *   - leave no leaked state on module unload
      * ============================================================== */
+    mutex_lock(&monitored_lock);
+    list_for_each_entry_safe(entry, tmp, &monitored_list, list) {
+        list_del(&entry->list);
+        kfree(entry);
+    }
+    mutex_unlock(&monitored_lock);
 
     cdev_del(&c_dev);
     device_destroy(cl, dev_num);
